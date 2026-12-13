@@ -354,6 +354,100 @@ def transform_silver_trips(
 
 
 # ---------------------------------------------------------------------------
+# Gold Analytical Aggregations
+# ---------------------------------------------------------------------------
+
+
+def compute_gold_daily_revenue(silver_df: DataFrame) -> DataFrame:
+    """Aggregate daily revenue, fares, tips, tolls, and trip counts."""
+    return (
+        silver_df.groupBy("pickup_date", "pickup_month", "pickup_day")
+        .agg(
+            F.count("*").alias("total_trips"),
+            F.round(F.sum("total_amount"), 2).alias("total_revenue"),
+            F.round(F.sum("fare_amount"), 2).alias("total_fare"),
+            F.round(F.sum("tip_amount"), 2).alias("total_tips"),
+            F.round(F.sum("tolls_amount"), 2).alias("total_tolls"),
+            F.round(F.avg("fare_amount"), 2).alias("avg_fare_per_trip"),
+            F.round(F.avg("total_amount"), 2).alias("avg_total_per_trip"),
+        )
+        .orderBy("pickup_date")
+    )
+
+
+def compute_gold_hourly_trips(silver_df: DataFrame) -> DataFrame:
+    """Aggregate hourly trip volume, revenue, duration, and speed trends."""
+    return (
+        silver_df.groupBy("pickup_month", "pickup_day", "pickup_hour")
+        .agg(
+            F.count("*").alias("total_trips"),
+            F.round(F.sum("total_amount"), 2).alias("total_revenue"),
+            F.round(F.avg("trip_duration_minutes"), 2).alias("avg_duration_minutes"),
+            F.round(F.avg("trip_distance"), 2).alias("avg_distance"),
+            F.round(F.avg("average_speed"), 2).alias("avg_speed_mph"),
+        )
+        .orderBy("pickup_month", "pickup_day", "pickup_hour")
+    )
+
+
+def compute_gold_zone_analysis(silver_df: DataFrame) -> DataFrame:
+    """Aggregate trip volume and revenue by pickup/drop-off zone pairs."""
+    return (
+        silver_df.groupBy(
+            "PULocationID",
+            "pickup_borough",
+            "pickup_zone",
+            "DOLocationID",
+            "dropoff_borough",
+            "dropoff_zone",
+        )
+        .agg(
+            F.count("*").alias("total_trips"),
+            F.round(F.sum("total_amount"), 2).alias("total_revenue"),
+            F.round(F.avg("fare_amount"), 2).alias("avg_fare"),
+            F.round(F.avg("trip_distance"), 2).alias("avg_distance"),
+            F.round(F.avg("trip_duration_minutes"), 2).alias("avg_duration_minutes"),
+        )
+        .orderBy(F.desc("total_trips"))
+    )
+
+
+def compute_gold_payment_analysis(silver_df: DataFrame) -> DataFrame:
+    """Aggregate trip volume, revenue, and tipping behavior by payment method."""
+    return (
+        silver_df.groupBy("payment_type", "payment_type_name")
+        .agg(
+            F.count("*").alias("total_trips"),
+            F.round(F.sum("total_amount"), 2).alias("total_revenue"),
+            F.round(F.avg("total_amount"), 2).alias("avg_total_amount"),
+            F.round(F.sum("tip_amount"), 2).alias("total_tips"),
+            F.round(F.avg("tip_amount"), 2).alias("avg_tip_amount"),
+        )
+        .orderBy(F.desc("total_trips"))
+    )
+
+
+def compute_gold_trip_metrics(silver_df: DataFrame) -> DataFrame:
+    """Aggregate monthly duration, distance, fare, and speed KPIs."""
+    return (
+        silver_df.groupBy("pickup_month")
+        .agg(
+            F.count("*").alias("total_trips"),
+            F.sum(F.when(F.col("is_zero_distance"), 1).otherwise(0)).alias("zero_distance_trips"),
+            F.round(F.avg("trip_duration_minutes"), 2).alias("avg_duration_minutes"),
+            F.round(F.max("trip_duration_minutes"), 2).alias("max_duration_minutes"),
+            F.round(F.avg("trip_distance"), 2).alias("avg_distance"),
+            F.round(F.max("trip_distance"), 2).alias("max_distance"),
+            F.round(F.avg("average_speed"), 2).alias("avg_speed_mph"),
+            F.round(F.avg("fare_amount"), 2).alias("avg_fare_amount"),
+            F.round(F.avg("total_amount"), 2).alias("avg_total_amount"),
+            F.round(F.sum("total_amount"), 2).alias("total_revenue"),
+        )
+        .orderBy("pickup_month")
+    )
+
+
+# ---------------------------------------------------------------------------
 # Data Quality Metrics Helper
 # ---------------------------------------------------------------------------
 
