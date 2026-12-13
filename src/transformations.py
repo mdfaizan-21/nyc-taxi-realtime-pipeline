@@ -1,15 +1,15 @@
-"""Reusable PySpark schema definitions, cleaning, and Medallion transformations.
+"""Reusable PySpark schema definitions, data quality validation, and Medallion transformations.
 
 Used by Bronze ingestion (02_bronze_ingestion) and the batch Silver pipeline
-(03_silver_transformation) to enforce canonical schemas, deduplication,
-derived metrics, and broadcast Taxi Zone enrichment.
+(03_silver_transformation) to enforce cleaning, quarantine routing, enrichment,
+and data quality metrics tracking.
 """
 
 from __future__ import annotations
 
 from typing import Iterable, Sequence
 
-from pyspark.sql import DataFrame, functions as F
+from pyspark.sql import DataFrame, SparkSession, functions as F
 from pyspark.sql.types import (
     DoubleType,
     IntegerType,
@@ -132,49 +132,102 @@ def extract_location_ids(zone_df: DataFrame) -> list[int]:
 
 
 # ---------------------------------------------------------------------------
-# Silver Cleaning & Deduplication
+# Data Quality Validation & Quarantine Separation
 # ---------------------------------------------------------------------------
 
 
-def filter_valid_trips(
+def validate_and_split_trips(
     df: DataFrame,
     valid_location_ids: Iterable[int] | None = None,
     max_passengers: int = 9,
-) -> DataFrame:
-    """Filter raw trips to records satisfying Silver business rules."""
+) -> tuple[DataFrame, DataFrame]:
+    """Validate Silver business rules and split into `(valid_df, rejected_df)`.
+
+    Rules enforced:
+    - Missing pickup or drop-off timestamp -> Reject
+    - Missing pickup or drop-off location ID -> Reject
+    - Missing fare amount -> Reject
+    - Drop-off before pickup -> Reject
+    - Negative or null trip distance -> Reject (zero-distance trips are retained
+      with `is_zero_distance=True` for investigation per requirements)
+    - Negative fare or negative total amount -> Reject
+    - Impossible passenger count (<= 0 or > `max_passengers`) -> Reject
+    - Invalid location ID (<= 0 or absent from `valid_location_ids`) -> Quarantine
+    """
     location_list = list(valid_location_ids) if valid_location_ids is not None else None
 
-    valid_condition = (
-        F.col("tpep_pickup_datetime").isNotNull()
-        & F.col("tpep_dropoff_datetime").isNotNull()
-        & F.col("PULocationID").isNotNull()
-        & F.col("DOLocationID").isNotNull()
-        & F.col("fare_amount").isNotNull()
-        & (F.col("tpep_dropoff_datetime") >= F.col("tpep_pickup_datetime"))
-        & F.col("trip_distance").isNotNull()
-        & (F.col("trip_distance") >= 0)
-        & (F.col("fare_amount") >= 0)
-        & (F.col("total_amount").isNull() | (F.col("total_amount") >= 0))
-        & (
-            F.col("passenger_count").isNull()
-            | ((F.col("passenger_count") > 0) & (F.col("passenger_count") <= max_passengers))
+    pu_invalid = F.col("PULocationID").isNotNull() & (
+        (F.col("PULocationID") <= 0)
+        | (
+            ~F.col("PULocationID").isin(location_list)
+            if location_list is not None
+            else F.lit(False)
         )
-        & (F.col("PULocationID") > 0)
-        & (F.col("DOLocationID") > 0)
+    )
+    do_invalid = F.col("DOLocationID").isNotNull() & (
+        (F.col("DOLocationID") <= 0)
+        | (
+            ~F.col("DOLocationID").isin(location_list)
+            if location_list is not None
+            else F.lit(False)
+        )
     )
 
-    if location_list is not None:
-        valid_condition = (
-            valid_condition
-            & F.col("PULocationID").isin(location_list)
-            & F.col("DOLocationID").isin(location_list)
-        )
+    reason_exprs = [
+        F.when(F.col("tpep_pickup_datetime").isNull(), F.lit("MISSING_PICKUP_TIMESTAMP")),
+        F.when(F.col("tpep_dropoff_datetime").isNull(), F.lit("MISSING_DROPOFF_TIMESTAMP")),
+        F.when(
+            F.col("PULocationID").isNull() | F.col("DOLocationID").isNull(),
+            F.lit("MISSING_LOCATION_ID"),
+        ),
+        F.when(F.col("fare_amount").isNull(), F.lit("MISSING_FARE_AMOUNT")),
+        F.when(
+            F.col("tpep_pickup_datetime").isNotNull()
+            & F.col("tpep_dropoff_datetime").isNotNull()
+            & (F.col("tpep_dropoff_datetime") < F.col("tpep_pickup_datetime")),
+            F.lit("DROPOFF_BEFORE_PICKUP"),
+        ),
+        F.when(
+            F.col("trip_distance").isNull() | (F.col("trip_distance") < 0),
+            F.lit("NEGATIVE_OR_NULL_TRIP_DISTANCE"),
+        ),
+        F.when(
+            F.col("fare_amount").isNotNull() & (F.col("fare_amount") < 0),
+            F.lit("NEGATIVE_FARE_AMOUNT"),
+        ),
+        F.when(
+            F.col("total_amount").isNotNull() & (F.col("total_amount") < 0),
+            F.lit("NEGATIVE_TOTAL_AMOUNT"),
+        ),
+        F.when(
+            F.col("passenger_count").isNotNull()
+            & ((F.col("passenger_count") <= 0) | (F.col("passenger_count") > max_passengers)),
+            F.lit("INVALID_PASSENGER_COUNT"),
+        ),
+        F.when(pu_invalid | do_invalid, F.lit("INVALID_LOCATION_ID")),
+    ]
 
-    return (
-        df.where(valid_condition)
+    annotated_df = df.withColumn("rejection_reasons", F.array_compact(F.array(*reason_exprs)))
+
+    valid_df = (
+        annotated_df.where(F.size(F.col("rejection_reasons")) == 0)
+        .drop("rejection_reasons")
         .withColumn("is_zero_distance", F.col("trip_distance") == F.lit(0.0))
         .withColumn("has_missing_passenger_count", F.col("passenger_count").isNull())
     )
+
+    rejected_df = (
+        annotated_df.where(F.size(F.col("rejection_reasons")) > 0)
+        .withColumn("rejection_reason", F.concat_ws(", ", F.col("rejection_reasons")))
+        .withColumn("quarantined_timestamp", F.current_timestamp())
+    )
+
+    return valid_df, rejected_df
+
+
+# ---------------------------------------------------------------------------
+# Deduplication
+# ---------------------------------------------------------------------------
 
 
 def deduplicate_batch_trips(
@@ -276,4 +329,71 @@ def enrich_with_taxi_zones(df: DataFrame, zone_df: DataFrame) -> DataFrame:
             how="left",
         )
         .drop("_do_location_id")
+    )
+
+
+def transform_silver_trips(
+    raw_df: DataFrame,
+    zone_df: DataFrame,
+    valid_location_ids: Iterable[int] | None = None,
+    deduplicate_batch: bool = True,
+    max_passengers: int = 9,
+) -> tuple[DataFrame, DataFrame]:
+    """Run the full Silver cleaning, deduplication, derivation, and enrichment pipeline."""
+    valid_df, rejected_df = validate_and_split_trips(
+        raw_df,
+        valid_location_ids=valid_location_ids,
+        max_passengers=max_passengers,
+    )
+    if deduplicate_batch:
+        valid_df = deduplicate_batch_trips(valid_df)
+
+    valid_df = add_derived_columns(valid_df)
+    valid_df = enrich_with_taxi_zones(valid_df, zone_df)
+    return valid_df, rejected_df
+
+
+# ---------------------------------------------------------------------------
+# Data Quality Metrics Helper
+# ---------------------------------------------------------------------------
+
+
+def build_data_quality_metrics_df(
+    spark: SparkSession,
+    pipeline_name: str,
+    batch_id: str,
+    total_received: int,
+    valid_records: int,
+    rejected_records: int,
+    duplicate_records: int,
+    null_pickup_or_dropoff: int,
+    processing_duration_seconds: float,
+) -> DataFrame:
+    """Create a single-row DataFrame summarizing pipeline data quality metrics."""
+    schema = StructType(
+        [
+            StructField("pipeline_name", StringType(), False),
+            StructField("batch_id", StringType(), False),
+            StructField("total_received", LongType(), False),
+            StructField("valid_records", LongType(), False),
+            StructField("rejected_records", LongType(), False),
+            StructField("duplicate_records", LongType(), False),
+            StructField("null_pickup_or_dropoff", LongType(), False),
+            StructField("processing_duration_seconds", DoubleType(), False),
+        ]
+    )
+    row = [
+        (
+            pipeline_name,
+            batch_id,
+            int(total_received),
+            int(valid_records),
+            int(rejected_records),
+            int(duplicate_records),
+            int(null_pickup_or_dropoff),
+            round(float(processing_duration_seconds), 3),
+        )
+    ]
+    return spark.createDataFrame(row, schema=schema).withColumn(
+        "recorded_at", F.current_timestamp()
     )
