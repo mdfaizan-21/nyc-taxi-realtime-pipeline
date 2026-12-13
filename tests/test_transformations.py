@@ -14,9 +14,15 @@ from src.transformations import (
     TAXI_ZONE_SCHEMA,
     YELLOW_TAXI_RAW_SCHEMA,
     add_derived_columns,
+    compute_gold_daily_revenue,
+    compute_gold_hourly_trips,
+    compute_gold_payment_analysis,
+    compute_gold_trip_metrics,
+    compute_gold_zone_analysis,
     deduplicate_batch_trips,
     enrich_with_taxi_zones,
     normalize_raw_columns,
+    transform_silver_trips,
     validate_and_split_trips,
 )
 
@@ -148,3 +154,33 @@ def test_add_derived_columns_and_zone_enrichment(spark) -> None:
     assert normal_trip["dropoff_zone"] == "Upper East Side North"
 
     assert zero_trip["average_speed"] is None
+
+
+def test_gold_aggregations_compute_expected_metrics(spark) -> None:
+    rows = [
+        _sample_trip_row(payment_type=1, fare_amount=20.0, tip_amount=4.0, total_amount=29.0),
+        _sample_trip_row(payment_type=2, fare_amount=10.0, tip_amount=0.0, total_amount=14.0),
+    ]
+    raw_df = spark.createDataFrame(rows, schema=YELLOW_TAXI_RAW_SCHEMA)
+    zone_df = _create_zone_df(spark)
+    silver_df, _ = transform_silver_trips(raw_df, zone_df, valid_location_ids=[132, 236])
+
+    daily = compute_gold_daily_revenue(silver_df).collect()[0]
+    assert daily["total_trips"] == 2
+    assert daily["total_revenue"] == 43.0
+    assert daily["total_tips"] == 4.0
+
+    hourly = compute_gold_hourly_trips(silver_df).collect()[0]
+    assert hourly["total_trips"] == 2
+    assert hourly["pickup_hour"] == 10
+
+    zone_agg = compute_gold_zone_analysis(silver_df).collect()[0]
+    assert zone_agg["pickup_zone"] == "JFK Airport"
+    assert zone_agg["total_trips"] == 2
+
+    payment_agg = compute_gold_payment_analysis(silver_df).collect()
+    assert len(payment_agg) == 2
+
+    metrics_agg = compute_gold_trip_metrics(silver_df).collect()[0]
+    assert metrics_agg["pickup_month"] == "2024-01"
+    assert metrics_agg["total_trips"] == 2
