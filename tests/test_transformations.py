@@ -1,4 +1,4 @@
-"""Unit tests for shared PySpark schemas, cleaning, deduplication, and enrichment."""
+"""Unit tests for shared PySpark schemas, cleaning, validation, and quarantine routing."""
 
 from __future__ import annotations
 
@@ -16,8 +16,8 @@ from src.transformations import (
     add_derived_columns,
     deduplicate_batch_trips,
     enrich_with_taxi_zones,
-    filter_valid_trips,
     normalize_raw_columns,
+    validate_and_split_trips,
 )
 
 
@@ -78,18 +78,40 @@ def test_normalize_raw_columns_handles_casing_and_missing_cols(spark) -> None:
     assert row["trip_distance"] is None
 
 
-def test_filter_valid_trips_retains_valid_and_zero_distance(spark) -> None:
+def test_validate_and_split_trips_separates_valid_zero_distance_and_rejected(spark) -> None:
     rows = [
-        _sample_trip_row(),
-        _sample_trip_row(trip_distance=0.0),
-        _sample_trip_row(fare_amount=-10.0, total_amount=-10.0),
-        _sample_trip_row(PULocationID=999),
+        _sample_trip_row(),  # valid
+        _sample_trip_row(trip_distance=0.0),  # valid zero-distance trip retained
+        _sample_trip_row(tpep_pickup_datetime=None),  # missing pickup
+        _sample_trip_row(
+            tpep_pickup_datetime=datetime(2024, 1, 15, 11, 0, 0),
+            tpep_dropoff_datetime=datetime(2024, 1, 15, 10, 45, 0),
+        ),  # dropoff before pickup
+        _sample_trip_row(fare_amount=-10.0, total_amount=-10.0),  # negative fare/total
+        _sample_trip_row(trip_distance=-1.5),  # negative distance
+        _sample_trip_row(passenger_count=12),  # invalid passenger count
+        _sample_trip_row(PULocationID=999),  # invalid location ID
     ]
     df = spark.createDataFrame(rows, schema=YELLOW_TAXI_RAW_SCHEMA)
 
-    valid_rows = filter_valid_trips(df, valid_location_ids=[132, 236]).collect()
+    valid_df, rejected_df = validate_and_split_trips(df, valid_location_ids=[132, 236])
+    valid_rows = valid_df.collect()
+    rejected_rows = rejected_df.collect()
+
     assert len(valid_rows) == 2
     assert sorted(r["is_zero_distance"] for r in valid_rows) == [False, True]
+    assert len(rejected_rows) == 6
+
+    reasons = " | ".join(r["rejection_reason"] for r in rejected_rows)
+    for expected_code in (
+        "MISSING_PICKUP_TIMESTAMP",
+        "DROPOFF_BEFORE_PICKUP",
+        "NEGATIVE_FARE_AMOUNT",
+        "NEGATIVE_OR_NULL_TRIP_DISTANCE",
+        "INVALID_PASSENGER_COUNT",
+        "INVALID_LOCATION_ID",
+    ):
+        assert expected_code in reasons
 
 
 def test_deduplicate_batch_trips_removes_exact_duplicates(spark) -> None:
@@ -103,8 +125,8 @@ def test_deduplicate_batch_trips_removes_exact_duplicates(spark) -> None:
 
 def test_add_derived_columns_and_zone_enrichment(spark) -> None:
     rows = [
-        _sample_trip_row(),
-        _sample_trip_row(trip_distance=0.0),
+        _sample_trip_row(),  # 30 mins, 6 miles -> 12.0 mph
+        _sample_trip_row(trip_distance=0.0),  # zero distance -> average_speed must be None
     ]
     df = spark.createDataFrame(rows, schema=YELLOW_TAXI_RAW_SCHEMA)
     zone_df = _create_zone_df(spark)
