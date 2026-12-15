@@ -1,10 +1,10 @@
 # Databricks notebook source
 # MAGIC %md
-# MAGIC # 05 - Spark APIs & RDD Operations
+# MAGIC # 05 - Spark Execution Lifecycle & APIs Analysis
 # MAGIC
-# MAGIC Demonstrates Spark APIs on the NYC Taxi dataset: DataFrames, Spark SQL,
-# MAGIC and low-level RDD transformations/actions (`map`, `reduceByKey`, `collect`)
-# MAGIC where supported by compute.
+# MAGIC Inspects Spark execution plans (Logical -> Analyzed -> Optimized -> Physical via
+# MAGIC `df.explain(True)`), Delta table storage layout (`DESCRIBE DETAIL`), and Spark APIs
+# MAGIC (DataFrames, Spark SQL, and RDDs).
 
 # COMMAND ----------
 
@@ -25,13 +25,31 @@ silver_trips_table = f"`{catalog_name}`.`{silver_schema}`.`yellow_taxi_trips`"
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Spark APIs Demonstration (DataFrames, Spark SQL, and RDDs)
+# MAGIC ## Step 1: Delta Layout & Execution Plan Lifecycle Inspection
 
 # COMMAND ----------
 
 from pyspark.sql import functions as F
 
 silver_df = spark.table(silver_trips_table)
+
+display(spark.sql(f"DESCRIBE DETAIL {silver_trips_table}"))
+
+# Inspect Parsed, Analyzed, Optimized Logical, and Physical Execution Plans
+zone_df = spark.table(bronze_zone_table).select("LocationID", "Borough", "Zone")
+trips_subset = spark.table(bronze_trips_table).select("PULocationID", "fare_amount", "total_amount")
+joined_plan_df = trips_subset.join(
+    zone_df, trips_subset.PULocationID == zone_df.LocationID, "left"
+)
+print("=== Spark Execution Plan Lifecycle (Parsed -> Analyzed -> Optimized -> Physical) ===")
+joined_plan_df.explain(True)
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## Step 5: Spark APIs Demonstration (DataFrames, Spark SQL, and RDDs)
+
+# COMMAND ----------
 
 # 1. DataFrame API (primary processing abstraction)
 df_borough_summary = (
