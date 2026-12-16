@@ -1,8 +1,9 @@
 """Reusable PySpark schema definitions, data quality validation, and Medallion transformations.
 
-Used by Bronze ingestion (02_bronze_ingestion) and the batch Silver pipeline
-(03_silver_transformation) to enforce cleaning, quarantine routing, enrichment,
-and data quality metrics tracking.
+Used by both the batch Silver/Gold notebooks (03_silver_transformation,
+04_gold_analytics) and the Structured Streaming pipeline (06_streaming_pipeline)
+so batch and streaming enforce identical cleaning, quarantine, enrichment, and
+aggregation rules.
 """
 
 from __future__ import annotations
@@ -57,6 +58,35 @@ YELLOW_TAXI_RAW_SCHEMA = StructType(
     ]
 )
 
+# JSON schema used when parsing Kafka string payloads via from_json().
+# Timestamps are parsed as strings first so malformed timestamps can be
+# quarantined individually rather than nulling the entire parsed struct.
+YELLOW_TAXI_JSON_SCHEMA = StructType(
+    [
+        StructField("trip_id", StringType(), nullable=True),
+        StructField("event_source_file", StringType(), nullable=True),
+        StructField("VendorID", LongType(), nullable=True),
+        StructField("tpep_pickup_datetime", StringType(), nullable=True),
+        StructField("tpep_dropoff_datetime", StringType(), nullable=True),
+        StructField("passenger_count", LongType(), nullable=True),
+        StructField("trip_distance", DoubleType(), nullable=True),
+        StructField("RatecodeID", LongType(), nullable=True),
+        StructField("store_and_fwd_flag", StringType(), nullable=True),
+        StructField("PULocationID", LongType(), nullable=True),
+        StructField("DOLocationID", LongType(), nullable=True),
+        StructField("payment_type", LongType(), nullable=True),
+        StructField("fare_amount", DoubleType(), nullable=True),
+        StructField("extra", DoubleType(), nullable=True),
+        StructField("mta_tax", DoubleType(), nullable=True),
+        StructField("tip_amount", DoubleType(), nullable=True),
+        StructField("tolls_amount", DoubleType(), nullable=True),
+        StructField("improvement_surcharge", DoubleType(), nullable=True),
+        StructField("total_amount", DoubleType(), nullable=True),
+        StructField("congestion_surcharge", DoubleType(), nullable=True),
+        StructField("Airport_fee", DoubleType(), nullable=True),
+    ]
+)
+
 # Canonical business columns used for batch exact-record deduplication
 BATCH_DEDUP_COLUMNS: tuple[str, ...] = (
     "VendorID",
@@ -90,10 +120,16 @@ def normalize_raw_columns(
     df: DataFrame,
     target_schema: StructType = YELLOW_TAXI_RAW_SCHEMA,
     preserve_extra_columns: Sequence[str] = (
+        "trip_id",
+        "event_source_file",
         "ingestion_timestamp",
         "source_file",
         "ingestion_date",
         "batch_id",
+        "kafka_topic",
+        "kafka_partition",
+        "kafka_offset",
+        "kafka_timestamp",
     ),
 ) -> DataFrame:
     """Align raw Yellow Taxi DataFrame columns and types to `target_schema`.
@@ -140,10 +176,12 @@ def validate_and_split_trips(
     df: DataFrame,
     valid_location_ids: Iterable[int] | None = None,
     max_passengers: int = 9,
+    require_trip_id: bool = False,
 ) -> tuple[DataFrame, DataFrame]:
     """Validate Silver business rules and split into `(valid_df, rejected_df)`.
 
-    Rules enforced:
+    Rules enforced (consistent across batch and streaming):
+    - Missing trip_id (when `require_trip_id=True`) -> Reject
     - Missing pickup or drop-off timestamp -> Reject
     - Missing pickup or drop-off location ID -> Reject
     - Missing fare amount -> Reject
@@ -207,6 +245,17 @@ def validate_and_split_trips(
         F.when(pu_invalid | do_invalid, F.lit("INVALID_LOCATION_ID")),
     ]
 
+    if require_trip_id and "trip_id" in df.columns:
+        reason_exprs.insert(
+            0,
+            F.when(
+                F.col("trip_id").isNull() | (F.trim(F.col("trip_id")) == ""),
+                F.lit("MISSING_TRIP_ID"),
+            ),
+        )
+    elif require_trip_id:
+        reason_exprs.insert(0, F.lit("MISSING_TRIP_ID"))
+
     annotated_df = df.withColumn("rejection_reasons", F.array_compact(F.array(*reason_exprs)))
 
     valid_df = (
@@ -226,6 +275,65 @@ def validate_and_split_trips(
 
 
 # ---------------------------------------------------------------------------
+# Streaming Kafka JSON Parsing
+# ---------------------------------------------------------------------------
+
+
+def parse_kafka_trip_json(
+    bronze_stream_df: DataFrame,
+    json_col: str = "raw_json",
+) -> tuple[DataFrame, DataFrame]:
+    """Parse raw JSON payloads from Kafka Bronze into `(parsed_df, malformed_df)`.
+
+    `parsed_df` flattens `YELLOW_TAXI_JSON_SCHEMA` fields, parses ISO/standard
+    pickup and drop-off timestamps into `TimestampType`, and preserves Kafka
+    metadata columns. `malformed_df` isolates rows where `from_json()` fails.
+    """
+    with_struct = bronze_stream_df.withColumn(
+        "_parsed", F.from_json(F.col(json_col), YELLOW_TAXI_JSON_SCHEMA)
+    )
+
+    malformed_df = (
+        with_struct.where(F.col("_parsed").isNull())
+        .drop("_parsed")
+        .withColumn("trip_id", F.lit(None).cast(StringType()))
+        .withColumn("rejection_reasons", F.array(F.lit("MALFORMED_JSON")))
+        .withColumn("rejection_reason", F.lit("MALFORMED_JSON"))
+        .withColumn("quarantined_timestamp", F.current_timestamp())
+    )
+
+    metadata_cols = [
+        c
+        for c in ("kafka_topic", "kafka_partition", "kafka_offset", "kafka_timestamp", "ingestion_timestamp", json_col)
+        if c in bronze_stream_df.columns
+    ]
+
+    parsed_df = (
+        with_struct.where(F.col("_parsed").isNotNull())
+        .select(
+            F.col("_parsed.*"),
+            *[F.col(c) for c in metadata_cols],
+        )
+        .withColumn(
+            "tpep_pickup_datetime",
+            F.coalesce(
+                F.to_timestamp(F.col("tpep_pickup_datetime"), "yyyy-MM-dd HH:mm:ss"),
+                F.to_timestamp(F.col("tpep_pickup_datetime")),
+            ),
+        )
+        .withColumn(
+            "tpep_dropoff_datetime",
+            F.coalesce(
+                F.to_timestamp(F.col("tpep_dropoff_datetime"), "yyyy-MM-dd HH:mm:ss"),
+                F.to_timestamp(F.col("tpep_dropoff_datetime")),
+            ),
+        )
+    )
+
+    return parsed_df, malformed_df
+
+
+# ---------------------------------------------------------------------------
 # Deduplication
 # ---------------------------------------------------------------------------
 
@@ -239,6 +347,16 @@ def deduplicate_batch_trips(
     if not existing_subset:
         return df.dropDuplicates()
     return df.dropDuplicates(existing_subset)
+
+
+def deduplicate_streaming_trips(
+    df: DataFrame,
+    watermark_column: str = "tpep_pickup_datetime",
+    watermark_delay: str = "10 minutes",
+    dedup_key: str = "trip_id",
+) -> DataFrame:
+    """Apply an event-time watermark and stateful deduplication on `trip_id`."""
+    return df.withWatermark(watermark_column, watermark_delay).dropDuplicates([dedup_key])
 
 
 # ---------------------------------------------------------------------------
