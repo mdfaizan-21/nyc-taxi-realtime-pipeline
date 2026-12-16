@@ -1,7 +1,8 @@
-"""Unit tests for shared PySpark schemas, cleaning, validation, and quarantine routing."""
+"""Unit tests for shared PySpark schemas, cleaning, validation, and Gold aggregations."""
 
 from __future__ import annotations
 
+import json
 from datetime import datetime
 
 import pytest
@@ -12,6 +13,7 @@ from pyspark.sql import Row
 
 from src.transformations import (
     TAXI_ZONE_SCHEMA,
+    YELLOW_TAXI_JSON_SCHEMA,
     YELLOW_TAXI_RAW_SCHEMA,
     add_derived_columns,
     compute_gold_daily_revenue,
@@ -22,6 +24,7 @@ from src.transformations import (
     deduplicate_batch_trips,
     enrich_with_taxi_zones,
     normalize_raw_columns,
+    parse_kafka_trip_json,
     transform_silver_trips,
     validate_and_split_trips,
 )
@@ -68,6 +71,10 @@ def test_explicit_schemas_have_expected_fields() -> None:
     assert "tpep_pickup_datetime" in raw_names
     assert "tpep_dropoff_datetime" in raw_names
     assert "Airport_fee" in raw_names
+
+    json_names = [f.name for f in YELLOW_TAXI_JSON_SCHEMA.fields]
+    assert "trip_id" in json_names
+    assert "event_source_file" in json_names
 
     zone_names = [f.name for f in TAXI_ZONE_SCHEMA.fields]
     assert zone_names == ["LocationID", "Borough", "Zone", "service_zone"]
@@ -120,6 +127,20 @@ def test_validate_and_split_trips_separates_valid_zero_distance_and_rejected(spa
         assert expected_code in reasons
 
 
+def test_validate_and_split_trips_enforces_trip_id_when_required(spark) -> None:
+    df = spark.createDataFrame(
+        [
+            {**_sample_trip_row(), "trip_id": "abc-123"},
+            {**_sample_trip_row(), "trip_id": None},
+            {**_sample_trip_row(), "trip_id": "   "},
+        ]
+    )
+    valid_df, rejected_df = validate_and_split_trips(df, require_trip_id=True)
+    assert valid_df.count() == 1
+    assert rejected_df.count() == 2
+    assert all("MISSING_TRIP_ID" in r["rejection_reason"] for r in rejected_df.collect())
+
+
 def test_deduplicate_batch_trips_removes_exact_duplicates(spark) -> None:
     row = _sample_trip_row()
     other = _sample_trip_row(PULocationID=236, fare_amount=25.0)
@@ -154,6 +175,41 @@ def test_add_derived_columns_and_zone_enrichment(spark) -> None:
     assert normal_trip["dropoff_zone"] == "Upper East Side North"
 
     assert zero_trip["average_speed"] is None
+
+
+def test_parse_kafka_trip_json_handles_valid_and_malformed_payloads(spark) -> None:
+    valid_json = json.dumps(
+        {
+            "trip_id": "trip-001",
+            "event_source_file": "yellow_tripdata_2024-01.parquet",
+            "VendorID": 1,
+            "tpep_pickup_datetime": "2024-01-15 10:00:00",
+            "tpep_dropoff_datetime": "2024-01-15 10:20:00",
+            "passenger_count": 1,
+            "trip_distance": 4.2,
+            "PULocationID": 132,
+            "DOLocationID": 236,
+            "payment_type": 2,
+            "fare_amount": 18.0,
+            "total_amount": 20.5,
+        }
+    )
+    bronze_df = spark.createDataFrame(
+        [
+            ("taxi-trips", 0, 1, valid_json),
+            ("taxi-trips", 0, 2, '{"trip_id": "broken"'),
+        ],
+        ["kafka_topic", "kafka_partition", "kafka_offset", "raw_json"],
+    )
+
+    parsed_df, malformed_df = parse_kafka_trip_json(bronze_df)
+    assert parsed_df.count() == 1
+    assert malformed_df.count() == 1
+    assert malformed_df.collect()[0]["rejection_reason"] == "MALFORMED_JSON"
+
+    parsed_row = parsed_df.collect()[0]
+    assert parsed_row["trip_id"] == "trip-001"
+    assert parsed_row["tpep_pickup_datetime"] == datetime(2024, 1, 15, 10, 0, 0)
 
 
 def test_gold_aggregations_compute_expected_metrics(spark) -> None:
