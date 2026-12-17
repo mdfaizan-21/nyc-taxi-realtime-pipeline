@@ -1,12 +1,17 @@
 # Databricks notebook source
 # MAGIC %md
-# MAGIC # 05 - Spark Execution Lifecycle & APIs Analysis
+# MAGIC # 05 - Spark Optimization & Execution Plan Analysis
 # MAGIC
-# MAGIC Inspects Spark execution plans (Logical -> Analyzed -> Optimized -> Physical via
-# MAGIC `df.explain(True)`), Delta table storage layout (`DESCRIBE DETAIL`), and Spark APIs
-# MAGIC (DataFrames, Spark SQL, and RDDs).
+# MAGIC Demonstrates practical Spark optimization techniques on the NYC Taxi dataset:
+# MAGIC 1. Partitioning strategy (`pickup_month` vs over-partitioning by `pickup_date`)
+# MAGIC 2. Caching reused DataFrames (with safe fallback on Serverless Spark Connect)
+# MAGIC 3. Broadcast joins (`broadcast(zone_df)`) vs standard sort-merge/shuffle joins
+# MAGIC 4. Execution plan inspection via `df.explain(True)`
+# MAGIC 5. Spark APIs demonstration: DataFrames, Spark SQL, and RDDs (where supported by compute)
 
 # COMMAND ----------
+
+import time
 
 dbutils.widgets.text("catalog_name", "nyc_taxi", "Unity Catalog Name")
 dbutils.widgets.text("bronze_schema", "bronze", "Bronze Schema")
@@ -25,7 +30,7 @@ silver_trips_table = f"`{catalog_name}`.`{silver_schema}`.`yellow_taxi_trips`"
 # COMMAND ----------
 
 # MAGIC %md
-# MAGIC ## Step 1: Delta Layout & Execution Plan Lifecycle Inspection
+# MAGIC ## Step 1: Partitioning & Delta Layout Inspection
 
 # COMMAND ----------
 
@@ -33,16 +38,71 @@ from pyspark.sql import functions as F
 
 silver_df = spark.table(silver_trips_table)
 
+# Verify partition distribution by pickup_month (avoids small-files problem from high-cardinality keys)
+display(
+    silver_df.groupBy("pickup_month")
+    .agg(
+        F.count("*").alias("record_count"),
+        F.countDistinct("pickup_date").alias("distinct_days"),
+    )
+    .orderBy("pickup_month")
+)
+
 display(spark.sql(f"DESCRIBE DETAIL {silver_trips_table}"))
 
-# Inspect Parsed, Analyzed, Optimized Logical, and Physical Execution Plans
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## Step 2: Caching Reused DataFrames
+
+# COMMAND ----------
+
+sample_df = silver_df.where(F.col("pickup_month") == "2024-01").select(
+    "PULocationID", "DOLocationID", "fare_amount", "total_amount", "trip_distance"
+)
+
+try:
+    t0 = time.monotonic()
+    sample_df.cache()
+    first_count = sample_df.count()  # materialize cache
+    t1 = time.monotonic()
+    cached_agg = sample_df.agg(F.avg("total_amount"), F.avg("trip_distance")).collect()
+    t2 = time.monotonic()
+    sample_df.unpersist()
+    print(
+        f"Cached count={first_count:,} materialized in {t1 - t0:.2f}s; "
+        f"subsequent reuse ran in {t2 - t1:.2f}s (unpersisted)."
+    )
+except Exception as exc:
+    # Databricks Serverless / Spark Connect manages caching transparently and disallows client .cache()
+    print(f"Explicit .cache() is not supported on this compute mode (Serverless/Spark Connect): {exc}")
+    t0 = time.monotonic()
+    _ = sample_df.agg(F.count("*"), F.avg("total_amount")).collect()
+    print(f"Serverless Photon/cache-managed execution completed in {time.monotonic() - t0:.2f}s.")
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## Step 3 & 4: Broadcast Joins vs Shuffle Joins + Physical Execution Plans
+
+# COMMAND ----------
+
 zone_df = spark.table(bronze_zone_table).select("LocationID", "Borough", "Zone")
 trips_subset = spark.table(bronze_trips_table).select("PULocationID", "fare_amount", "total_amount")
-joined_plan_df = trips_subset.join(
+
+# Disable auto-broadcast temporarily only if Classic compute permits, to contrast plans
+standard_join_df = trips_subset.hint("merge").join(
     zone_df, trips_subset.PULocationID == zone_df.LocationID, "left"
 )
-print("=== Spark Execution Plan Lifecycle (Parsed -> Analyzed -> Optimized -> Physical) ===")
-joined_plan_df.explain(True)
+broadcast_join_df = trips_subset.join(
+    F.broadcast(zone_df), trips_subset.PULocationID == zone_df.LocationID, "left"
+)
+
+print("=== Standard Shuffle/Sort-Merge Join Plan ===")
+standard_join_df.explain(True)
+
+print("=== Broadcast Hash Join Plan (Eliminates Large Table Shuffle) ===")
+broadcast_join_df.explain(True)
 
 # COMMAND ----------
 
